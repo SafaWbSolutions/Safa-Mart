@@ -13,12 +13,10 @@ $title = clean_product_title($product['title'] ?? 'Product');
 if ($title === '') {
     $title = 'Product';
 }
-$price = (float) ($product['price'] ?? 0);
-$mrp = (float) ($product['mrp'] ?? 0);
-$discount = (int) ($product['discount_percent'] ?? 0);
-if ($discount <= 0) {
-    $discount = calculate_discount($mrp, $price);
-}
+$priceDisplay = resolve_price_display($product);
+$price = $priceDisplay['price'];
+$mrp = $priceDisplay['mrp'];
+$discount = $priceDisplay['discount'];
 $platform = clean_text($product['source_platform'] ?? 'Store');
 if ($platform === '' || $platform === 'Other') {
     $platform = 'Store';
@@ -39,7 +37,7 @@ if ($description === '') {
 }
 $gallery = product_gallery($product);
 $primaryImage = $gallery[0] ?? '';
-$savings = max(0, (float) round($mrp - $price));
+$savings = (float) $priceDisplay['savings'];
 $productUrl = site_url('product.php?slug=' . rawurlencode((string) ($product['slug'] ?? '')));
 $buyUrl = site_url('go.php?id=' . $id);
 $lastChecked = human_date($product['last_synced_at'] ?? ($product['updated_at'] ?? null));
@@ -241,16 +239,19 @@ $schema = [
     'url'         => $productUrl,
     'brand'       => ['@type' => 'Brand', 'name' => $brand !== '' ? $brand : $platform],
     'category'    => $category !== '' ? $category : 'Deals',
-    'offers'      => [
+];
+// Never publish an offer price that could not be verified.
+if ($price > 0) {
+    $schema['offers'] = [
         '@type'         => 'Offer',
         'url'           => $buyUrl,
         'priceCurrency' => 'INR',
-        'price'         => number_format(max(0, $price), 2, '.', ''),
+        'price'         => number_format($price, 2, '.', ''),
         'availability'  => 'https://schema.org/InStock',
         'itemCondition' => 'https://schema.org/NewCondition',
         'seller'        => ['@type' => 'Organization', 'name' => $platform],
-    ],
-];
+    ];
+}
 if ($gallery) {
     $schema['image'] = array_values($gallery);
 }
@@ -565,6 +566,10 @@ $faqSchema = [
                         <?php endif; ?>
                     </div>
                     <p class="hero-tax">Inclusive of all taxes · same price as <?= e($platform) ?></p>
+                    <p class="price-watch">
+                        <span class="price-watch-icon" aria-hidden="true">i</span>
+                        <span>Price and offers on <?= e($platform) ?> can change at any time — please confirm the final amount before paying.</span>
+                    </p>
                     <?php if ($savings > 0): ?>
                         <div class="hero-save">
                             <div class="hero-save-text">
@@ -859,6 +864,7 @@ $faqSchema = [
         <?php elseif ($discount > 0): ?>
             <em><?= $discount ?>% off</em>
         <?php endif; ?>
+        <small class="mobile-price-watch">Price may change on <?= e($platform) ?></small>
     </div>
     <a class="mobile-buy-btn" href="<?= e($buyUrl) ?>" target="_blank" rel="nofollow sponsored noopener">
         Buy Now

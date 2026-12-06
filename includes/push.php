@@ -585,12 +585,10 @@ function push_payload_for_product(array $product): array
     if ($name === '') {
         $name = 'Fresh deal on Safa Mart';
     }
-    $price = (float) ($product['price'] ?? 0);
-    $mrp = (float) ($product['mrp'] ?? 0);
-    $discount = (int) ($product['discount_percent'] ?? 0);
-    if ($discount <= 0 && $price > 0 && $mrp > $price) {
-        $discount = (int) round((($mrp - $price) / $mrp) * 100);
-    }
+    $priceDisplay = resolve_price_display($product);
+    $price = $priceDisplay['price'];
+    $mrp = $priceDisplay['mrp'];
+    $discount = $priceDisplay['discount'];
 
     $pieces = [];
     if ($price > 0) {

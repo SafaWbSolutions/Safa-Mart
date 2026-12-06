@@ -271,6 +271,112 @@ function truncate_text(string $text, int $limit): string
     return strlen($text) > $limit ? rtrim(substr($text, 0, $limit - 1)) . '…' : $text;
 }
 
+/**
+ * Can this price be shown to a buyer without embarrassing us?
+ *
+ * Merchant pages occasionally leak a stray number (a per-unit price, a
+ * "Rs 64" inside a base64 blob, a pack price) into the price field. Anything
+ * under 5% of the listed MRP, or a few rupees on an expensive item, is a
+ * parsing accident rather than a real deal.
+ */
+function price_is_trustworthy(float $price, float $mrp): bool
+{
+    if ($price <= 0 || $price > 100000000) {
+        return false;
+    }
+    if ($mrp > 0) {
+        if ($price < $mrp * 0.05) {
+            return false;
+        }
+        if ($price < 10 && $mrp > 300) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Marketplaces write the selling price into their share text
+ * ("Buy ... at Rs. 3596"), which is a reliable cross-check when the
+ * structured data is missing or malformed.
+ */
+function price_from_listing_text(string $text): float
+{
+    if ($text === '') {
+        return 0.0;
+    }
+    if (preg_match('/(?:at|from|only)\s+(?:Rs\.?|INR|₹)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i', $text, $match)) {
+        return normalize_price($match[1]);
+    }
+    return 0.0;
+}
+
+/**
+ * Single source of truth for the price a page renders.
+ *
+ * Stored rows that fail the trust check are either recovered from the listing
+ * description or hidden ("Check price") — a wrong price is worse than no price.
+ * MRP values that look like per-unit prices (₹133.33) are dropped so the
+ * discount badge cannot lie either.
+ *
+ * @param array<string,mixed> $product
+ * @return array{price:float,mrp:float,discount:int,savings:float,recovered:bool,changed:bool}
+ */
+function resolve_price_display(array $product): array
+{
+    $price = (float) ($product['price'] ?? 0);
+    $mrp = (float) ($product['mrp'] ?? 0);
+    $storedPrice = $price;
+    $storedMrp = $mrp;
+    $recovered = false;
+
+    // The listing share text ("Buy ... at Rs. 3596") is generated from the real
+    // selling price in the same fetch, but it sometimes quotes the MRP instead.
+    $listingPrice = price_from_listing_text((string) ($product['description'] ?? ''));
+    $listingIsMrp = $listingPrice > 0 && $mrp > 0
+        && abs($listingPrice - $mrp) <= max(1.0, $mrp * 0.02);
+    $listingUsable = $listingPrice > 0 && !$listingIsMrp;
+
+    // The known "Rs 64" parsing bug: a sub-₹100 price that the share text
+    // contradicts by more than 2x.
+    if ($listingUsable && $price > 0 && $price < 100 && $listingPrice >= 100 && $listingPrice > $price * 2) {
+        $price = $listingPrice;
+        $recovered = true;
+    }
+
+    if (!price_is_trustworthy($price, $mrp)) {
+        if ($listingUsable && price_is_trustworthy($listingPrice, $mrp)) {
+            $price = $listingPrice;
+            $recovered = true;
+        } else {
+            $price = 0.0;
+        }
+    }
+
+    // Per-unit MRPs (₹133.33, ₹110.34) are not real MRPs.
+    if ($mrp > 0 && abs($mrp - round($mrp)) > 0.011) {
+        $mrp = 0.0;
+    }
+    if ($mrp > 0 && $price > 0 && $mrp < $price) {
+        $mrp = 0.0;
+    }
+    if ($mrp <= 0 || $price <= 0) {
+        $mrp = 0.0;
+    }
+
+    $savings = ($mrp > $price) ? round($mrp - $price, 2) : 0.0;
+    $discount = ($mrp > $price && $mrp > 0) ? calculate_discount($mrp, $price) : 0;
+
+    return [
+        'price'     => $price,
+        'mrp'       => $mrp,
+        'discount'  => $discount,
+        'savings'   => $savings,
+        'recovered' => $recovered,
+        'changed'   => $recovered || $mrp !== $storedMrp || $price !== $storedPrice,
+    ];
+}
+
 /** @param mixed $value */
 function normalize_price($value): float
 {
@@ -1430,12 +1536,10 @@ function render_product_card(array $product): string
         $title = 'Product';
     }
     $slug = (string) ($product['slug'] ?? '');
-    $price = (float) ($product['price'] ?? 0);
-    $mrp = (float) ($product['mrp'] ?? 0);
-    $discount = (int) ($product['discount_percent'] ?? 0);
-    if ($discount <= 0) {
-        $discount = calculate_discount($mrp, $price);
-    }
+    $priceDisplay = resolve_price_display($product);
+    $price = $priceDisplay['price'];
+    $mrp = $priceDisplay['mrp'];
+    $discount = $priceDisplay['discount'];
     $platform = clean_text($product['source_platform'] ?? 'Store');
     if ($platform === '' || $platform === 'Other') {
         $platform = 'Store';
@@ -1532,12 +1636,10 @@ function render_spotlight_hero_card(array $product): string
         $title = 'Product';
     }
     $slug = (string) ($product['slug'] ?? '');
-    $price = (float) ($product['price'] ?? 0);
-    $mrp = (float) ($product['mrp'] ?? 0);
-    $discount = (int) ($product['discount_percent'] ?? 0);
-    if ($discount <= 0) {
-        $discount = calculate_discount($mrp, $price);
-    }
+    $priceDisplay = resolve_price_display($product);
+    $price = $priceDisplay['price'];
+    $mrp = $priceDisplay['mrp'];
+    $discount = $priceDisplay['discount'];
     $saving = max(0, (float) round($mrp - $price));
     $platform = clean_text($product['source_platform'] ?? 'Store');
     if ($platform === '' || $platform === 'Other') {
@@ -1602,12 +1704,10 @@ function render_offer_rail_card(array $product, int $rank = 0): string
         $title = 'Product';
     }
     $slug = (string) ($product['slug'] ?? '');
-    $price = (float) ($product['price'] ?? 0);
-    $mrp = (float) ($product['mrp'] ?? 0);
-    $discount = (int) ($product['discount_percent'] ?? 0);
-    if ($discount <= 0) {
-        $discount = calculate_discount($mrp, $price);
-    }
+    $priceDisplay = resolve_price_display($product);
+    $price = $priceDisplay['price'];
+    $mrp = $priceDisplay['mrp'];
+    $discount = $priceDisplay['discount'];
     $platform = clean_text($product['source_platform'] ?? 'Store');
     if ($platform === '' || $platform === 'Other') {
         $platform = 'Store';
@@ -1720,6 +1820,7 @@ function render_merchant_app_bridge(array $product, string $affiliateUrl, string
         . '<a class="bridge-link" id="bridge-web" href="' . e($affiliateUrl) . '" rel="nofollow sponsored noopener">'
         . 'Continue on website</a>'
         . '<p class="bridge-note">If the app is not installed, we open the website automatically.</p>'
+        . '<p class="bridge-note">Price and offers can change on ' . e($platform) . ' — please confirm the final amount before paying.</p>'
         . '</main>';
 
     // Paint the bridge before the network round-trips below.

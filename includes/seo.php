@@ -509,7 +509,7 @@ function seo_product_feed_xml(): string
                     }
                     $image = (string) ($product['thumbnail_url'] ?? '');
                     $slug = (string) ($product['slug'] ?? '');
-                    $price = (float) ($product['price'] ?? 0);
+                    $price = resolve_price_display($product)['price'];
                     if ($slug === '' || $price <= 0 || !preg_match('#^https?://#i', $image)) {
                         continue;
                     }
@@ -526,7 +526,12 @@ function seo_product_feed_xml(): string
 
         foreach ($items as $product) {
             $title = clean_product_title((string) ($product['title'] ?? ''));
-            $price = (float) ($product['price'] ?? 0);
+            $priceDisplay = resolve_price_display($product);
+            $price = $priceDisplay['price'];
+            if ($price <= 0) {
+                // Never feed an unverified price to Shopping feeds.
+                continue;
+            }
             $description = truncate_text(trim((string) ($product['description'] ?? '')), 900);
             if ($description === '') {
                 $description = $title . ' available on ' . (string) ($product['source_platform'] ?? 'the store') . '.';

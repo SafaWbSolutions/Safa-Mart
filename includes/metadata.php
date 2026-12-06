@@ -120,6 +120,15 @@ function collect_json_ld_products(string $html): array
             continue;
         }
         $decoded = json_decode($raw, true);
+        if (!is_array($decoded)) {
+            // Merchant pages (Myntra) embed raw control characters inside JSON
+            // strings, which makes json_decode reject the whole block. Without
+            // this the price fell through to the loose text regex below.
+            $cleaned = preg_replace('/[\x00-\x1F]/', ' ', $raw);
+            if (is_string($cleaned)) {
+                $decoded = json_decode($cleaned, true);
+            }
+        }
         if (is_array($decoded)) {
             walk_json_ld($decoded, $products);
         }
@@ -457,7 +466,14 @@ function extract_title_from_html(string $html, array $meta, array $jsonProduct):
 
 function extract_price_from_text(string $text): float
 {
-    if (preg_match('/(?:₹|Rs\.?|INR)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i', $text, $match)) {
+    // Only visible text is safe to scan. Inline base64 blobs (fonts, images,
+    // hydration payloads) contain strings such as "...G1rs64c3wv..." that a
+    // loose currency regex happily reads as "Rs 64".
+    $visible = preg_replace('#<(script|style|noscript|template)\b[^>]*>.*?</\1>#is', ' ', $text);
+    if (is_string($visible) && trim($visible) !== '') {
+        $text = $visible;
+    }
+    if (preg_match('/(?<![\w\/])(?:₹|Rs\.?|INR)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?![0-9A-Za-z])/i', $text, $match)) {
         return normalize_price($match[1]);
     }
     if (preg_match('/"(?:price|salePrice|sellingPrice|finalPrice)"\s*:\s*"?([0-9][0-9,]*(?:\.[0-9]{1,2})?)"/i', $text, $match)) {
@@ -891,6 +907,8 @@ function scrape_product_metadata(string $url): array
         $meta['og:price:amount'] ?? null,
         $meta['product:sale_price:amount'] ?? null,
         $meta['twitter:data1'] ?? null,
+        // "Buy ... at Rs. 3596" from the share text beats a blind page scan.
+        price_from_listing_text($description),
         $meta['price'] ?? null,
     ];
     foreach ($priceCandidates as $candidate) {
@@ -926,6 +944,15 @@ function scrape_product_metadata(string $url): array
     }
     if ($mrp <= 0) {
         $mrp = extract_mrp_from_text($html);
+    }
+    // A price under 5% of the listed MRP (or a couple of rupees on a costly
+    // item) is a parsing accident, never a deal. Publish no price instead.
+    if ($price > 0 && !price_is_trustworthy($price, $mrp)) {
+        $price = 0.0;
+    }
+    // Per-unit prices (₹133.33/piece) are not real MRPs.
+    if ($mrp > 0 && abs($mrp - round($mrp)) > 0.011) {
+        $mrp = 0.0;
     }
     // Last resort: derive MRP from the "45% OFF" label on the page.
     if ($mrp <= $price && $price > 0 && preg_match('/(\d{1,2})\s*%\s*OFF/i', $html, $offMatch)) {

@@ -402,6 +402,28 @@ def discount_percent(mrp: float, price: float) -> int:
     return max(0, min(99, int(round(((mrp - price) / mrp) * 100))))
 
 
+def price_is_trustworthy(price: float, mrp: float) -> bool:
+    """Reject stray numbers (a per-unit price, "Rs 64" inside a base64 blob)."""
+    if price <= 0 or price > 100_000_000:
+        return False
+    if mrp > 0:
+        if price < mrp * 0.05:
+            return False
+        if price < 10 and mrp > 300:
+            return False
+    return True
+
+
+def price_from_listing_text(text: str) -> float:
+    """Marketplaces write the selling price into their share text."""
+    match = re.search(
+        r"(?:at|from|only)\s+(?:Rs\.?|INR|₹)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",
+        text or "",
+        re.I,
+    )
+    return normalize_price(match.group(1)) if match else 0.0
+
+
 # Category average price benchmarks (updated periodically)
 # Used for fake MRP detection: if MRP > 3x category avg, flag as suspicious
 CATEGORY_AVG_PRICE = {
@@ -1002,7 +1024,13 @@ def parse_metadata(html: str, base_url: str) -> dict[str, Any]:
         try:
             walk(json.loads(raw))
         except (json.JSONDecodeError, TypeError):
-            continue
+            # Merchant pages embed raw control characters inside JSON strings,
+            # which makes json.loads reject the whole block.
+            cleaned = re.sub(r"[\x00-\x1f]", " ", raw)
+            try:
+                walk(json.loads(cleaned))
+            except (json.JSONDecodeError, TypeError):
+                continue
 
     product_ld = json_products[0] if json_products else {}
     offer: dict[str, Any] = {}
@@ -1064,6 +1092,8 @@ def parse_metadata(html: str, base_url: str) -> dict[str, Any]:
         offer.get("price"),
         offer.get("lowPrice"),
         first_meta(meta, ["product:price:amount", "og:price:amount", "product:sale_price:amount", "twitter:data1"]),
+        # "Buy ... at Rs. 3596" from the share text beats a blind page scan.
+        price_from_listing_text(description),
     ]
     price = 0.0
     for candidate in price_candidates:
@@ -1072,7 +1102,16 @@ def parse_metadata(html: str, base_url: str) -> dict[str, Any]:
             price = candidate_price
             break
     if price <= 0:
-        rom_match = re.search(r"(?:₹|Rs\.?|INR)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", html[:500000], re.I)
+        # Only visible text is safe to scan: inline base64 blobs contain
+        # strings like "...G1rs64c3wv..." that a loose regex reads as "Rs 64".
+        visible_text = re.sub(
+            r"(?is)<(script|style|noscript|template)\b[^>]*>.*?</\1>", " ", html[:500000]
+        )
+        rom_match = re.search(
+            r"(?<![\w/])(?:₹|Rs\.?|INR)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?![0-9A-Za-z])",
+            visible_text,
+            re.I,
+        )
         if rom_match:
             price = normalize_price(rom_match.group(1))
     if currency != "INR" and price > 0:
@@ -1112,6 +1151,27 @@ def parse_metadata(html: str, base_url: str) -> dict[str, Any]:
         )
         if json_mrp:
             mrp = normalize_price(json_mrp.group(1))
+
+    # The share text ("Buy ... at Rs. 3596") comes from the real selling price
+    # in the same fetch, but it sometimes quotes the MRP instead.
+    listing_price = price_from_listing_text(description)
+    listing_is_mrp = (
+        listing_price > 0 and mrp > 0 and abs(listing_price - mrp) <= max(1.0, mrp * 0.02)
+    )
+    listing_usable = listing_price > 0 and not listing_is_mrp
+    if listing_usable and 0 < price < 100 and listing_price >= 100 and listing_price > price * 2:
+        price = listing_price
+    # Never publish a price we cannot trust; leave the stored listing as it is.
+    if price > 0 and not price_is_trustworthy(price, mrp):
+        if listing_usable and price_is_trustworthy(listing_price, mrp):
+            price = listing_price
+        else:
+            raise ScrapeError(
+                f"Unverified price {price} against MRP {mrp}; listing left unchanged."
+            )
+    # Per-unit prices (₹133.33/piece) are not real MRPs.
+    if mrp > 0 and abs(mrp - round(mrp)) > 0.011:
+        mrp = 0.0
 
     # Last resort: derive MRP from the "45% OFF" label shown on the page.
     if mrp <= price:

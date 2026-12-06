@@ -543,13 +543,11 @@ if (SUPABASE_URL !== '') {
                     <?php
                     $heroPalette = $heroPalettes[$heroIndex % count($heroPalettes)];
                     $heroTitle = clean_product_title((string) ($heroProduct['title'] ?? 'Product'));
-                    $heroPrice = (float) ($heroProduct['price'] ?? 0);
-                    $heroMrp = (float) ($heroProduct['mrp'] ?? 0);
-                    $heroDiscount = (int) ($heroProduct['discount_percent'] ?? 0);
-                    if ($heroDiscount <= 0) {
-                        $heroDiscount = calculate_discount($heroMrp, $heroPrice);
-                    }
-                    $heroSaving = max(0, (float) round($heroMrp - $heroPrice));
+                    $heroDisplay = resolve_price_display($heroProduct);
+                    $heroPrice = $heroDisplay['price'];
+                    $heroMrp = $heroDisplay['mrp'];
+                    $heroDiscount = $heroDisplay['discount'];
+                    $heroSaving = (float) $heroDisplay['savings'];
                     $heroPlatform = clean_text((string) ($heroProduct['source_platform'] ?? 'Store'));
                     $heroImage = (string) ($heroProduct['thumbnail_url'] ?? '');
                     if (!preg_match('#^https?://#i', $heroImage)) {
